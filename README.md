@@ -60,6 +60,7 @@ Aplicativo nativo em **Java 17**, com **AndroidX Media3**, Gradle Wrapper e SDK 
 | --- | --- |
 | [Desenvolvimento](docs/DESENVOLVIMENTO.md) | Ambiente, comandos, assinatura, arquitetura e origem do projeto. |
 | [Engenharia da versão 1.3](docs/ENGENHARIA-1.3.md) | Presets comprovados no Lark, cache de capas, gestos e limites da reconstrução. |
+| [Validação da versão 1.4.1](docs/validacao-1.4.1.json) | Download segmentado em alta velocidade, fila com cancelamento, priorização e retomada sem perda de progresso. |
 | [Validação da versão 1.4.0](docs/validacao-1.4.0.json) | Aba Baixar com fila, fila visual de reprodução, aleatório em loop, ganho e integridade do APK. |
 | [Validação da versão 1.3.6](docs/validacao-1.3.6.json) | Gestos, rolagem, controles de volume, testes e integridade do APK. |
 | [Correção da logo — 1.3.1](docs/validacao-1.3.1.json) | Renderização Android em diferentes tamanhos e integridade do APK. |

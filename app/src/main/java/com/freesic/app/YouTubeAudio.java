@@ -42,21 +42,34 @@ import org.schabi.newpipe.extractor.stream.StreamType;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import okhttp3.Call;
+import okhttp3.ConnectionPool;
+import okhttp3.Dispatcher;
 
 public final class YouTubeAudio {
     private static final String USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -64,6 +77,8 @@ public final class YouTubeAudio {
     private static final int MAX_SEARCH_RESULTS = 20;
     private static final long MAX_ARTWORK_BYTES = 5L * 1024L * 1024L;
     private static final int THUMB_CACHE_BYTES = 8 * 1024 * 1024;
+    private static final long CHUNK_SIZE = 256L * 1024L;
+    private static final int SEGMENT_WORKERS = 3;
     private static final Object INIT_LOCK = new Object();
     private static volatile boolean initialized;
 
@@ -74,13 +89,22 @@ public final class YouTubeAudio {
         }
     };
 
-    private static final OkHttpClient HTTP = new OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(20, TimeUnit.SECONDS)
-            .writeTimeout(20, TimeUnit.SECONDS)
-            .followRedirects(true)
-            .followSslRedirects(true)
-            .build();
+    private static final OkHttpClient HTTP = buildHttpClient();
+
+    private static OkHttpClient buildHttpClient() {
+        Dispatcher dispatcher = new Dispatcher();
+        dispatcher.setMaxRequests(32);
+        dispatcher.setMaxRequestsPerHost(12);
+        return new OkHttpClient.Builder()
+                .dispatcher(dispatcher)
+                .connectionPool(new ConnectionPool(8, 2, TimeUnit.MINUTES))
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(20, TimeUnit.SECONDS)
+                .writeTimeout(20, TimeUnit.SECONDS)
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .build();
+    }
 
     private YouTubeAudio() {}
 
@@ -132,6 +156,19 @@ public final class YouTubeAudio {
 
     public interface ProgressListener {
         void onProgress(long downloadedBytes, long totalBytes);
+    }
+
+    public interface CancelCheck {
+        boolean isPaused();
+        boolean isCancelled();
+    }
+
+    public static final class DownloadPausedException extends IOException {
+        public DownloadPausedException() { super("Download pausado"); }
+    }
+
+    public static final class DownloadCancelledException extends IOException {
+        public DownloadCancelledException() { super("Download cancelado"); }
     }
 
     public static boolean isYouTubeUrl(String input) {
@@ -315,7 +352,37 @@ public final class YouTubeAudio {
         );
     }
 
+    public static long[] savedProgress(Context context, VideoInfo info, AudioOption option) {
+        if (context == null || info == null || option == null) return new long[]{0L, 0L};
+        Context app = context.getApplicationContext();
+        File partDir = new File(app.getFilesDir(), "yt-parts");
+        String key = partialKey(info, option);
+        File partFile = new File(partDir, key + ".part");
+        File metaFile = new File(partDir, key + ".meta");
+        if (!partFile.isFile() || !metaFile.isFile()) return new long[]{0L, 0L};
+        PartialMeta meta = readMeta(metaFile);
+        if (meta == null || meta.totalBytes <= 0 || partFile.length() != meta.totalBytes) {
+            return new long[]{0L, 0L};
+        }
+        return new long[]{computeCompletedBytes(meta.done, meta.totalBytes, meta.chunkSize), meta.totalBytes};
+    }
+
+    public static void discardPartial(Context context, VideoInfo info, AudioOption option) {
+        if (context == null || info == null || option == null) return;
+        Context app = context.getApplicationContext();
+        File partDir = new File(app.getFilesDir(), "yt-parts");
+        String key = partialKey(info, option);
+        deleteQuietly(new File(partDir, key + ".part"));
+        deleteQuietly(new File(partDir, key + ".meta"));
+    }
+
     public static Track download(Context context, VideoInfo info, AudioOption option, ProgressListener listener)
+            throws IOException {
+        return download(context, info, option, listener, null);
+    }
+
+    public static Track download(Context context, VideoInfo info, AudioOption option,
+                                 ProgressListener listener, CancelCheck control)
             throws IOException {
         if (context == null || info == null || option == null || option.url == null || option.url.isEmpty()) {
             throw new IllegalArgumentException("Dados de download inválidos.");
@@ -327,12 +394,27 @@ public final class YouTubeAudio {
         String ext = nonEmpty(option.extension, "m4a");
         String mime = nonEmpty(option.mimeType, "audio/mp4");
 
+        File partDir = new File(app.getFilesDir(), "yt-parts");
+        if (!partDir.exists() && !partDir.mkdirs()) {
+            throw new IOException("Não foi possível preparar pasta temporária de download.");
+        }
+        String key = partialKey(info, option);
+        File partFile = new File(partDir, key + ".part");
+        File metaFile = new File(partDir, key + ".meta");
+
+        downloadToPartialFile(info, option, partFile, metaFile, listener, control);
+
         String trackUri;
-        if (Build.VERSION.SDK_INT >= 29) {
-            trackUri = downloadMediaStore(app, option, title, artist, baseName, ext, mime,
-                    info.durationSec, listener);
-        } else {
-            trackUri = downloadLegacyPublicFile(app, option, baseName, ext, mime, listener);
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                trackUri = saveFileToMediaStore(app, partFile, title, artist, baseName, ext, mime,
+                        info.durationSec);
+            } else {
+                trackUri = saveFileToLegacyPublic(app, partFile, baseName, ext, mime);
+            }
+        } finally {
+            deleteQuietly(partFile);
+            deleteQuietly(metaFile);
         }
 
         String artUri = downloadThumbnail(app, trackUri, info.thumbnailUrl);
@@ -357,9 +439,9 @@ public final class YouTubeAudio {
         return track;
     }
 
-    private static String downloadMediaStore(Context app, AudioOption option, String title, String artist,
-                                             String baseName, String ext, String mime, long durationSec,
-                                             ProgressListener listener) throws IOException {
+    private static String saveFileToMediaStore(Context app, File sourceFile, String title, String artist,
+                                               String baseName, String ext, String mime, long durationSec)
+            throws IOException {
         ContentResolver resolver = app.getContentResolver();
         ContentValues values = new ContentValues();
         values.put(MediaStore.Audio.Media.DISPLAY_NAME, baseName + "." + ext);
@@ -378,9 +460,10 @@ public final class YouTubeAudio {
             throw new IOException("Não foi possível criar o arquivo na pasta Músicas.");
         }
         try {
-            try (OutputStream out = resolver.openOutputStream(itemUri)) {
+            try (InputStream in = new FileInputStream(sourceFile);
+                 OutputStream out = resolver.openOutputStream(itemUri)) {
                 if (out == null) throw new IOException("Não foi possível gravar o arquivo de áudio.");
-                streamToOutput(option.url, option.approxBytes, out, listener);
+                copyStream(in, out);
             }
             ContentValues ready = new ContentValues();
             ready.put(MediaStore.Audio.Media.IS_PENDING, 0);
@@ -394,22 +477,19 @@ public final class YouTubeAudio {
     }
 
     @SuppressWarnings("deprecation")
-    private static String downloadLegacyPublicFile(Context app, AudioOption option, String baseName,
-                                                   String ext, String mime, ProgressListener listener)
-            throws IOException {
+    private static String saveFileToLegacyPublic(Context app, File sourceFile, String baseName,
+                                                 String ext, String mime) throws IOException {
         File musicDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC);
         File freesicDir = new File(musicDir, "Freesic");
         if (!freesicDir.exists() && !freesicDir.mkdirs()) {
             throw new IOException("Permita o armazenamento para salvar músicas em Music/Freesic.");
         }
         File target = uniqueFile(freesicDir, baseName, ext);
-        try {
-            try (OutputStream out = new FileOutputStream(target)) {
-                streamToOutput(option.url, option.approxBytes, out, listener);
-            }
+        try (InputStream in = new FileInputStream(sourceFile);
+             OutputStream out = new FileOutputStream(target)) {
+            copyStream(in, out);
         } catch (IOException | RuntimeException e) {
-            //noinspection ResultOfMethodCallIgnored
-            target.delete();
+            deleteQuietly(target);
             if (e instanceof IOException) throw (IOException) e;
             throw new IOException("Falha ao salvar áudio: " + e.getMessage(), e);
         }
@@ -433,13 +513,267 @@ public final class YouTubeAudio {
         return scanned[0] != null ? scanned[0].toString() : Uri.fromFile(target).toString();
     }
 
-    private static void streamToOutput(String url, long approxBytes, OutputStream out, ProgressListener listener)
-            throws IOException {
+    private static void copyStream(InputStream in, OutputStream out) throws IOException {
+        byte[] buffer = new byte[32768];
+        int read;
+        while ((read = in.read(buffer)) != -1) {
+            out.write(buffer, 0, read);
+        }
+        out.flush();
+    }
+
+    private static void downloadToPartialFile(VideoInfo info, AudioOption option, File partFile, File metaFile,
+                                              ProgressListener listener, CancelCheck control) throws IOException {
+        checkControl(control);
+        AtomicReference<String> activeUrl = new AtomicReference<>(option.url);
+        Object refreshLock = new Object();
+
+        PartialMeta existingMeta = (partFile.isFile() && metaFile.isFile()) ? readMeta(metaFile) : null;
+        long total = (existingMeta != null && existingMeta.totalBytes > 0 && partFile.length() == existingMeta.totalBytes)
+                ? existingMeta.totalBytes
+                : probeTotalLength(activeUrl.get());
+
+        if (total <= 0) {
+            // Fallback for streams without Range/Content-Range support
+            try {
+                try (OutputStream out = new FileOutputStream(partFile)) {
+                    streamSequential(activeUrl.get(), option.approxBytes, out, listener, control);
+                }
+                return;
+            } catch (DownloadCancelledException e) {
+                deleteQuietly(partFile);
+                deleteQuietly(metaFile);
+                throw e;
+            }
+        }
+
+        long chunkSize = existingMeta != null && existingMeta.totalBytes == total && existingMeta.chunkSize > 0
+                ? existingMeta.chunkSize
+                : CHUNK_SIZE;
+        int chunkCount = (int) ((total + chunkSize - 1) / chunkSize);
+        char[] done;
+        if (existingMeta != null && existingMeta.totalBytes == total
+                && existingMeta.done != null && existingMeta.done.length == chunkCount
+                && partFile.length() == total) {
+            done = existingMeta.done;
+        } else {
+            done = new char[chunkCount];
+            Arrays.fill(done, '0');
+            try (RandomAccessFile initRaf = new RandomAccessFile(partFile, "rw")) {
+                initRaf.setLength(total);
+            }
+            writeMeta(metaFile, total, chunkSize, done);
+        }
+
+        long initialBytes = computeCompletedBytes(done, total, chunkSize);
+        AtomicLong completedBytes = new AtomicLong(initialBytes);
+        if (listener != null) {
+            listener.onProgress(initialBytes, total);
+        }
+        if (initialBytes >= total) return;
+
+        int remainingChunks = 0;
+        for (char c : done) if (c != '1') remainingChunks++;
+        int workers = Math.max(1, Math.min(SEGMENT_WORKERS, remainingChunks));
+
+        Object stateLock = new Object();
+        boolean[] claimed = new boolean[chunkCount];
+        for (int i = 0; i < chunkCount; i++) {
+            if (done[i] == '1') claimed[i] = true;
+        }
+
+        ExecutorService pool = Executors.newFixedThreadPool(workers);
+        try (RandomAccessFile raf = new RandomAccessFile(partFile, "rw")) {
+            Callable<Void> worker = () -> {
+                while (true) {
+                    checkControl(control);
+                    int idx = -1;
+                    synchronized (stateLock) {
+                        for (int i = 0; i < chunkCount; i++) {
+                            if (!claimed[i]) {
+                                claimed[i] = true;
+                                idx = i;
+                                break;
+                            }
+                        }
+                    }
+                    if (idx < 0) return null;
+
+                    long start = idx * chunkSize;
+                    long end = Math.min(total - 1, start + chunkSize - 1);
+                    int expectedLen = (int) (end - start + 1);
+                    byte[] chunkData = fetchRangeChunk(info, option, activeUrl, refreshLock, start, end, expectedLen, control);
+
+                    long nowCompleted;
+                    synchronized (stateLock) {
+                        raf.seek(start);
+                        raf.write(chunkData);
+                        if (done[idx] != '1') {
+                            done[idx] = '1';
+                            writeMeta(metaFile, total, chunkSize, done);
+                            nowCompleted = completedBytes.addAndGet(chunkData.length);
+                        } else {
+                            nowCompleted = completedBytes.get();
+                        }
+                    }
+                    if (listener != null) {
+                        listener.onProgress(Math.min(total, nowCompleted), total);
+                    }
+                }
+            };
+
+            List<Future<Void>> futures = new ArrayList<>(workers);
+            for (int w = 0; w < workers; w++) futures.add(pool.submit(worker));
+            for (Future<Void> f : futures) {
+                try {
+                    f.get();
+                } catch (ExecutionException e) {
+                    pool.shutdownNow();
+                    Throwable cause = e.getCause();
+                    if (cause instanceof DownloadCancelledException) {
+                        deleteQuietly(partFile);
+                        deleteQuietly(metaFile);
+                        throw (DownloadCancelledException) cause;
+                    }
+                    if (cause instanceof DownloadPausedException) {
+                        throw (DownloadPausedException) cause;
+                    }
+                    if (cause instanceof IOException) throw (IOException) cause;
+                    throw new IOException("Falha no download segmentado: " + (cause != null ? cause.getMessage() : e.getMessage()), cause);
+                } catch (InterruptedException e) {
+                    pool.shutdownNow();
+                    Thread.currentThread().interrupt();
+                    throw new DownloadPausedException();
+                }
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private static byte[] fetchRangeChunk(VideoInfo info, AudioOption option, AtomicReference<String> activeUrl,
+                                          Object refreshLock, long start, long end, int expectedLen,
+                                          CancelCheck control) throws IOException {
+        boolean refreshed = false;
+        IOException lastError = null;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            checkControl(control);
+            String currentUrl = activeUrl.get();
+            okhttp3.Request req = new okhttp3.Request.Builder()
+                    .url(currentUrl)
+                    .header("User-Agent", USER_AGENT)
+                    .header("Accept-Encoding", "identity")
+                    .header("Range", "bytes=" + start + "-" + end)
+                    .build();
+            Call call = HTTP.newCall(req);
+            try (okhttp3.Response res = call.execute()) {
+                if ((res.code() == 401 || res.code() == 403) && !refreshed) {
+                    refreshed = true;
+                    refreshStreamUrl(info, option, activeUrl, currentUrl, refreshLock);
+                    continue;
+                }
+                if (res.code() != 206 && !(start == 0 && res.code() == 200 && res.body() != null && res.body().contentLength() == expectedLen)) {
+                    throw new IOException("Erro ao baixar trecho (HTTP " + res.code() + ").");
+                }
+                ResponseBody body = res.body();
+                if (body == null) {
+                    throw new IOException("Resposta de áudio vazia.");
+                }
+                ByteArrayOutputStream out = new ByteArrayOutputStream(expectedLen);
+                byte[] buf = new byte[16384];
+                try (InputStream in = body.byteStream()) {
+                    int read;
+                    while ((read = in.read(buf)) != -1) {
+                        if (control != null) {
+                            if (control.isCancelled()) {
+                                call.cancel();
+                                throw new DownloadCancelledException();
+                            }
+                            if (control.isPaused()) {
+                                call.cancel();
+                                throw new DownloadPausedException();
+                            }
+                        }
+                        if (Thread.currentThread().isInterrupted()) {
+                            call.cancel();
+                            throw new DownloadPausedException();
+                        }
+                        out.write(buf, 0, read);
+                    }
+                }
+                byte[] bytes = out.toByteArray();
+                if (bytes.length != expectedLen && res.code() == 206) {
+                    throw new IOException("Trecho incompleto (" + bytes.length + " de " + expectedLen + " bytes).");
+                }
+                return bytes;
+            } catch (DownloadCancelledException | DownloadPausedException e) {
+                throw e;
+            } catch (IOException e) {
+                lastError = e;
+                checkControl(control);
+            }
+        }
+        throw lastError != null ? lastError : new IOException("Falha ao baixar áudio.");
+    }
+
+    private static void refreshStreamUrl(VideoInfo info, AudioOption option, AtomicReference<String> activeUrl,
+                                         String failedUrl, Object refreshLock) throws IOException {
+        synchronized (refreshLock) {
+            if (!failedUrl.equals(activeUrl.get())) return;
+            try {
+                VideoInfo fresh = inspect(info.url);
+                for (AudioOption opt : fresh.audioOptions) {
+                    if (opt.qualityLabel.equals(option.qualityLabel)) {
+                        activeUrl.set(opt.url);
+                        return;
+                    }
+                }
+                for (AudioOption opt : fresh.audioOptions) {
+                    if (opt.extension.equals(option.extension)) {
+                        activeUrl.set(opt.url);
+                        return;
+                    }
+                }
+                if (!fresh.audioOptions.isEmpty()) {
+                    activeUrl.set(fresh.audioOptions.get(0).url);
+                    return;
+                }
+            } catch (ExtractionException e) {
+                throw new IOException("Link expirado e não foi possível renovar: " + e.getMessage(), e);
+            }
+        }
+    }
+
+    private static long probeTotalLength(String url) {
+        okhttp3.Request req = new okhttp3.Request.Builder()
+                .url(url)
+                .header("User-Agent", USER_AGENT)
+                .header("Accept-Encoding", "identity")
+                .header("Range", "bytes=0-0")
+                .build();
+        try (okhttp3.Response res = HTTP.newCall(req).execute()) {
+            String cr = res.header("Content-Range");
+            if (cr != null) {
+                int slash = cr.lastIndexOf('/');
+                if (slash >= 0 && slash + 1 < cr.length()) {
+                    String totalStr = cr.substring(slash + 1).trim();
+                    if (!"*".equals(totalStr)) {
+                        return Long.parseLong(totalStr);
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        return -1L;
+    }
+
+    private static void streamSequential(String url, long approxBytes, OutputStream out,
+                                         ProgressListener listener, CancelCheck control) throws IOException {
         long downloaded = 0L;
         long total = approxBytes;
         int attempts = 0;
 
         while (attempts < 3) {
+            checkControl(control);
             attempts++;
             okhttp3.Request.Builder req = new okhttp3.Request.Builder()
                     .url(url)
@@ -448,7 +782,8 @@ public final class YouTubeAudio {
             if (downloaded > 0) {
                 req.header("Range", "bytes=" + downloaded + "-");
             }
-            try (okhttp3.Response res = HTTP.newCall(req.build()).execute()) {
+            Call call = HTTP.newCall(req.build());
+            try (okhttp3.Response res = call.execute()) {
                 if (downloaded > 0 && res.code() != 206) {
                     throw new IOException("Servidor não suportou retomada do download (HTTP " + res.code() + ").");
                 }
@@ -470,8 +805,13 @@ public final class YouTubeAudio {
                 try (InputStream in = body.byteStream()) {
                     int read;
                     while ((read = in.read(buffer)) != -1) {
+                        if (control != null) {
+                            if (control.isCancelled()) { call.cancel(); throw new DownloadCancelledException(); }
+                            if (control.isPaused()) { call.cancel(); throw new DownloadPausedException(); }
+                        }
                         if (Thread.currentThread().isInterrupted()) {
-                            throw new IOException("Download cancelado.");
+                            call.cancel();
+                            throw new DownloadPausedException();
                         }
                         out.write(buffer, 0, read);
                         downloaded += read;
@@ -487,11 +827,86 @@ public final class YouTubeAudio {
                     }
                     return;
                 }
+            } catch (DownloadCancelledException | DownloadPausedException e) {
+                throw e;
             } catch (IOException e) {
-                if (Thread.currentThread().isInterrupted() || attempts >= 3 || downloaded == 0 || total <= 0) {
+                if (attempts >= 3 || downloaded == 0 || total <= 0) {
                     throw e;
                 }
             }
+        }
+    }
+
+    private static void checkControl(CancelCheck control) throws IOException {
+        if (control != null) {
+            if (control.isCancelled()) throw new DownloadCancelledException();
+            if (control.isPaused()) throw new DownloadPausedException();
+        }
+        if (Thread.currentThread().isInterrupted()) {
+            throw new DownloadPausedException();
+        }
+    }
+
+    private static String partialKey(VideoInfo info, AudioOption option) {
+        return sha256Hex(nonEmpty(info.url, option.url) + "|" + nonEmpty(option.qualityLabel, option.extension));
+    }
+
+    private static long computeCompletedBytes(char[] done, long totalBytes, long chunkSize) {
+        long sum = 0L;
+        for (int i = 0; i < done.length; i++) {
+            if (done[i] == '1') {
+                long start = i * chunkSize;
+                long end = Math.min(totalBytes, start + chunkSize);
+                sum += Math.max(0L, end - start);
+            }
+        }
+        return Math.min(totalBytes, sum);
+    }
+
+    private static final class PartialMeta {
+        final long totalBytes, chunkSize;
+        final char[] done;
+
+        PartialMeta(long totalBytes, long chunkSize, char[] done) {
+            this.totalBytes = totalBytes;
+            this.chunkSize = chunkSize;
+            this.done = done;
+        }
+    }
+
+    private static PartialMeta readMeta(File metaFile) {
+        try (InputStream in = new FileInputStream(metaFile);
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+            String raw = out.toString(StandardCharsets.UTF_8.name());
+            long total = -1L, chunkSize = CHUNK_SIZE;
+            char[] done = null;
+            for (String line : raw.split("\\r?\\n")) {
+                if (line.startsWith("total=")) total = Long.parseLong(line.substring(6).trim());
+                else if (line.startsWith("chunkSize=")) chunkSize = Long.parseLong(line.substring(10).trim());
+                else if (line.startsWith("done=")) done = line.substring(5).trim().toCharArray();
+            }
+            if (total > 0 && chunkSize > 0 && done != null) {
+                return new PartialMeta(total, chunkSize, done);
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    private static void writeMeta(File metaFile, long totalBytes, long chunkSize, char[] done) throws IOException {
+        String content = "total=" + totalBytes + "\nchunkSize=" + chunkSize + "\ndone=" + new String(done) + "\n";
+        try (FileOutputStream out = new FileOutputStream(metaFile)) {
+            out.write(content.getBytes(StandardCharsets.UTF_8));
+            out.flush();
+        }
+    }
+
+    private static void deleteQuietly(File file) {
+        if (file != null && file.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            file.delete();
         }
     }
 

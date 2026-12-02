@@ -42,12 +42,18 @@ public final class MainActivity extends ComponentActivity {
     private static final class DownloadItem {
         final YouTubeAudio.VideoInfo info;
         final YouTubeAudio.AudioOption option;
-        DownloadItem(YouTubeAudio.VideoInfo info,YouTubeAudio.AudioOption option){this.info=info;this.option=option;}
+        long downloadedBytes;
+        long totalBytes;
+        volatile boolean paused;
+        volatile boolean cancelled;
+        DownloadItem(YouTubeAudio.VideoInfo info,YouTubeAudio.AudioOption option){
+            this.info=info;this.option=option;this.totalBytes=Math.max(0L,option.approxBytes);
+        }
     }
-    private String ytQuery="",ytError="",ytDownloadTitle="",ytDownloadFormat="",ytDownloadStatus="";
+    private String ytQuery="",ytError="",ytDownloadTitle="",ytDownloadFormat="",ytDownloadStatus="",ytRenderedQueueSignature="";
     private List<YouTubeAudio.SearchResult> ytResults=new ArrayList<>();
-    private final Deque<DownloadItem> ytDownloadQueue=new ArrayDeque<>();
-    private DownloadItem ytActiveDownload=null;
+    private final List<DownloadItem> ytDownloadQueue=new ArrayList<>();
+    private DownloadItem ytActiveDownload=null,ytPreemptTarget=null;
     private boolean ytSearching=false,ytDownloading=false,ytDownloadDone=false,ytDownloadFailed=false,ytShowProgressCard=false;
     private int ytSearchGen=0,ytDownloadProgress=0;
     private Track ytDownloadedTrack=null;
@@ -55,7 +61,7 @@ public final class MainActivity extends ComponentActivity {
     private YouTubeAudio.AudioOption pendingDownloadOption=null;
     private EditText ytInput;private ListView ytList;private BaseAdapter ytAdapter;
     private LinearLayout ytProgressCard,ytQueueBox;private TextView ytProgressTitle,ytProgressFormat,ytProgressDetail,ytEmptyTitle,ytEmptyHelp;
-    private ProgressBar ytProgressBar;private Button ytPlayNowBtn,ytCloseProgressBtn;
+    private ProgressBar ytProgressBar;private Button ytPlayNowBtn,ytCancelActiveBtn,ytCloseProgressBtn;
     private boolean loaded=false,scanning=false,started=false,dragging=false;
     private MediaController controller;private ListenableFuture<MediaController> future;
     private LinearLayout root,content,mini,nav,appHeader;
@@ -98,7 +104,7 @@ public final class MainActivity extends ComponentActivity {
         handler.post(progress);
     }
     @Override protected void onStop(){started=false;handler.removeCallbacks(progress);if(video!=null)video.setPlayer(null);if(future!=null)MediaController.releaseFuture(future);future=null;controller=null;if(quickVolume!=null)quickVolume.dismiss();super.onStop();}
-    @Override protected void onDestroy(){if(gainWarning!=null)gainWarning.dismiss();getContentResolver().unregisterContentObserver(mediaObserver);handler.removeCallbacksAndMessages(null);io.shutdown();searchExecutor.shutdown();downloadExecutor.shutdown();thumbExecutor.shutdown();super.onDestroy();}
+    @Override protected void onDestroy(){if(ytActiveDownload!=null)ytActiveDownload.paused=true;if(gainWarning!=null)gainWarning.dismiss();getContentResolver().unregisterContentObserver(mediaObserver);handler.removeCallbacksAndMessages(null);io.shutdown();searchExecutor.shutdown();downloadExecutor.shutdown();thumbExecutor.shutdown();super.onDestroy();}
     private int dp(float n){return (int)(n*getResources().getDisplayMetrics().density+.5f);}
     private TextView text(String value,int size,int color,boolean bold){TextView t=new TextView(this);t.setText(value);t.setTextSize(size);t.setTextColor(color);t.setTypeface(getResources().getFont(bold?R.font.inter_bold:R.font.inter_regular));t.setIncludeFontPadding(false);return t;}
     private LinearLayout col(){LinearLayout l=new LinearLayout(this);l.setOrientation(LinearLayout.VERTICAL);return l;}
@@ -134,7 +140,7 @@ public final class MainActivity extends ComponentActivity {
     private void heading(String title,String ignored){gap(content,4);TextView h=text(title,38,INK,true);h.setMaxLines(2);content.addView(h);gap(content,10);}
     private void render(){
         content.removeAllViews();list=null;count=null;search=null;
-        ytInput=null;ytList=null;ytAdapter=null;ytProgressCard=null;ytQueueBox=null;ytProgressTitle=null;ytProgressFormat=null;ytProgressDetail=null;ytProgressBar=null;ytPlayNowBtn=null;ytCloseProgressBtn=null;ytEmptyTitle=null;ytEmptyHelp=null;
+        ytInput=null;ytList=null;ytAdapter=null;ytProgressCard=null;ytQueueBox=null;ytRenderedQueueSignature="";ytProgressTitle=null;ytProgressFormat=null;ytProgressDetail=null;ytProgressBar=null;ytPlayNowBtn=null;ytCancelActiveBtn=null;ytCloseProgressBtn=null;ytEmptyTitle=null;ytEmptyHelp=null;
         for(int i=0;i<nav.getChildCount();i++){Button b=(Button)nav.getChildAt(i);boolean active=b.getText().toString().equals(section);b.setTextColor(active?BLUE:MUTED);b.setBackgroundColor(Color.TRANSPARENT);b.setCompoundDrawableTintList(ColorStateList.valueOf(active?BLUE:MUTED));}
         if(section.equals("Ajustes")){settings();return;}if(section.equals("Baixar")){downloadTab();return;}if(section.equals("Playlists")&&group==null){playlists();return;}
         if(group!=null){LinearLayout back=row();back.addView(icon("@down","Voltar",()->{group=null;render();}),new LinearLayout.LayoutParams(dp(36),dp(40)));back.addView(text(section.equals("Playlists")?"PLAYLIST":"BIBLIOTECA",11,MUTED,false));content.addView(back);}
@@ -236,7 +242,7 @@ public final class MainActivity extends ComponentActivity {
             items.addView(button(label,false,()->{switch(label){case "Atualizar biblioteca":scan();toast("Atualizando a biblioteca");break;case "Escolher arquivos":pickMedia();break;case "Permissões da biblioteca":requestLibrary();break;case "Volume e amplificação":volume();break;case "Equalizador":effects();break;case "Temporizador":timer();break;case "Exportar playlists e favoritos":startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/json").addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE,"freesic-backup.json"),52);break;case "Importar backup":startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE),53);break;default:about();}}));gap(items,10);
         }items.addView(text("O backup guarda organização e referências aos arquivos, não as músicas. Em outro aparelho, algumas referências podem precisar ser refeitas.",12,MUTED,false));gap(items,18);scroll.addView(items);content.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));installChrome(scroll,scroll);
     }
-    private void about(){new VolumeDialogBuilder(this).setTitle("Freesic 1.4.0").setMessage("Sua música. Seu espaço.\n\nUm player independente, feito para sua biblioteca local. Sem anúncios, contas ou rastreamento.\n\nCompatibilidade de áudio, vídeo e efeitos depende dos decodificadores do seu aparelho.").setNeutralButton("Licenças",(d,w)->{try(InputStream in=getAssets().open("third_party_notices.txt")){ByteArrayOutputStream out=new ByteArrayOutputStream();byte[] bytes=new byte[4096];int n;while((n=in.read(bytes))!=-1)out.write(bytes,0,n);ScrollView s=new ScrollView(this);TextView t=text(out.toString("UTF-8"),12,INK,false);t.setPadding(dp(18),dp(12),dp(18),dp(12));s.addView(t);new VolumeDialogBuilder(this).setTitle("Software de terceiros").setView(s).setPositiveButton("Fechar",null).show();}catch(IOException e){toast("Licenças disponíveis no projeto do Freesic");}}).setPositiveButton("Fechar",null).show();}
+    private void about(){new VolumeDialogBuilder(this).setTitle("Freesic 1.4.1").setMessage("Sua música. Seu espaço.\n\nUm player independente, feito para sua biblioteca local. Sem anúncios, contas ou rastreamento.\n\nCompatibilidade de áudio, vídeo e efeitos depende dos decodificadores do seu aparelho.").setNeutralButton("Licenças",(d,w)->{try(InputStream in=getAssets().open("third_party_notices.txt")){ByteArrayOutputStream out=new ByteArrayOutputStream();byte[] bytes=new byte[4096];int n;while((n=in.read(bytes))!=-1)out.write(bytes,0,n);ScrollView s=new ScrollView(this);TextView t=text(out.toString("UTF-8"),12,INK,false);t.setPadding(dp(18),dp(12),dp(18),dp(12));s.addView(t);new VolumeDialogBuilder(this).setTitle("Software de terceiros").setView(s).setPositiveButton("Fechar",null).show();}catch(IOException e){toast("Licenças disponíveis no projeto do Freesic");}}).setPositiveButton("Fechar",null).show();}
     private void showPlayer(){
         if(playerDialog!=null&&playerDialog.isShowing())return;Track t=current();if(t==null){toast("Escolha uma música para abrir o player");return;}
         float height=getResources().getDisplayMetrics().heightPixels/getResources().getDisplayMetrics().density;float rhythm=Math.min(1f,height/816f);int width=getResources().getDisplayMetrics().widthPixels;
@@ -777,6 +783,14 @@ public final class MainActivity extends ComponentActivity {
         LinearLayout.LayoutParams playLp=new LinearLayout.LayoutParams(-2,-2);playLp.rightMargin=dp(8);
         progressActions.addView(ytPlayNowBtn,playLp);
 
+        ytCancelActiveBtn=button("Cancelar",false,this::cancelActiveDownload);
+        ytCancelActiveBtn.setTextSize(12);ytCancelActiveBtn.setTextColor(0xffFF9A9A);
+        ytCancelActiveBtn.setMinHeight(dp(40));ytCancelActiveBtn.setMinimumHeight(dp(40));
+        ytCancelActiveBtn.setBackground(rippleBg(0xff35212B,12));
+        ytCancelActiveBtn.setPadding(dp(14),dp(6),dp(14),dp(6));
+        LinearLayout.LayoutParams cancelLp=new LinearLayout.LayoutParams(-2,-2);cancelLp.rightMargin=dp(8);
+        progressActions.addView(ytCancelActiveBtn,cancelLp);
+
         ytCloseProgressBtn=button("Fechar",false,()->{ytShowProgressCard=false;syncDownloadProgressCard();});
         ytCloseProgressBtn.setTextSize(12);ytCloseProgressBtn.setMinHeight(dp(40));ytCloseProgressBtn.setMinimumHeight(dp(40));
         ytCloseProgressBtn.setBackground(rippleBg(0xff22354D,12));
@@ -831,9 +845,17 @@ public final class MainActivity extends ComponentActivity {
         ytProgressDetail.setText(ytDownloadStatus);
         ytProgressDetail.setTextColor(ytDownloadFailed?0xffFF8B8B:(ytDownloadDone?BLUE:MUTED));
         ytPlayNowBtn.setVisibility(!ytDownloading&&ytDownloadDone&&ytDownloadedTrack!=null?View.VISIBLE:View.GONE);
+        if(ytCancelActiveBtn!=null)ytCancelActiveBtn.setVisibility(ytDownloading?View.VISIBLE:View.GONE);
         ytCloseProgressBtn.setVisibility(ytDownloading||!ytDownloadQueue.isEmpty()?View.GONE:View.VISIBLE);
 
         if(ytQueueBox!=null){
+            StringBuilder sigBuilder=new StringBuilder();
+            for(DownloadItem queued:ytDownloadQueue)sigBuilder.append(queued.info.url).append('|').append(queued.option.qualityLabel).append('|').append(queued.downloadedBytes).append('\n');
+            String sig=sigBuilder.toString();
+            if(sig.equals(ytRenderedQueueSignature)&&(sig.isEmpty()?ytQueueBox.getVisibility()==View.GONE:ytQueueBox.getChildCount()>0)){
+                return;
+            }
+            ytRenderedQueueSignature=sig;
             ytQueueBox.removeAllViews();
             if(ytDownloadQueue.isEmpty()){
                 ytQueueBox.setVisibility(View.GONE);
@@ -845,7 +867,12 @@ public final class MainActivity extends ComponentActivity {
                 LinearLayout qHead=row();
                 TextView qLabel=text("Na fila ("+ytDownloadQueue.size()+")",12,BLUE,true);
                 addWeighted(qHead,qLabel);
-                Button clearQueue=button("Limpar fila",false,()->{ytDownloadQueue.clear();syncDownloadProgressCard();toast("Fila de downloads limpa");});
+                Button clearQueue=button("Limpar fila",false,()->{
+                    List<DownloadItem> removed=new ArrayList<>(ytDownloadQueue);
+                    ytDownloadQueue.clear();ytPreemptTarget=null;
+                    for(DownloadItem r:removed)io.execute(()->YouTubeAudio.discardPartial(MainActivity.this,r.info,r.option));
+                    syncDownloadProgressCard();toast("Fila de downloads limpa");
+                });
                 clearQueue.setTextSize(11);clearQueue.setTextColor(MUTED);
                 clearQueue.setBackgroundColor(Color.TRANSPARENT);
                 clearQueue.setMinHeight(dp(32));clearQueue.setMinimumHeight(dp(32));
@@ -855,16 +882,48 @@ public final class MainActivity extends ComponentActivity {
                 int idx=1;
                 for(DownloadItem queued:new ArrayList<>(ytDownloadQueue)){
                     LinearLayout qRow=row();
-                    qRow.setPadding(0,dp(4),0,dp(4));
-                    TextView qName=text(idx+". "+queued.info.title+" ("+queued.option.qualityLabel+")",12,INK,false);
+                    qRow.setPadding(0,dp(5),0,dp(5));
+                    LinearLayout qMeta=col();
+                    TextView qName=text(idx+". "+queued.info.title,12,INK,false);
                     qName.setSingleLine();qName.setEllipsize(TextUtils.TruncateAt.END);
-                    addWeighted(qRow,qName);
+                    qMeta.addView(qName);
+                    String qInfo=queued.option.qualityLabel;
+                    if(queued.downloadedBytes>0&&queued.totalBytes>0){
+                        int qPct=(int)Math.min(99L,Math.max(1L,queued.downloadedBytes*100L/queued.totalBytes));
+                        qInfo+=" · "+qPct+"% salvo ("+formatBytes(queued.downloadedBytes)+" / "+formatBytes(queued.totalBytes)+")";
+                    }else{
+                        qInfo+=" · Aguardando";
+                    }
+                    TextView qSub=text(qInfo,11,queued.downloadedBytes>0?BLUE:MUTED,false);
+                    qSub.setSingleLine();qSub.setEllipsize(TextUtils.TruncateAt.END);
+                    qMeta.addView(qSub);
+                    addWeighted(qRow,qMeta);
+
                     DownloadItem target=queued;
-                    Button rm=button("✕",false,()->{ytDownloadQueue.remove(target);syncDownloadProgressCard();});
-                    rm.setContentDescription("Remover "+queued.info.title+" da fila de downloads");
-                    rm.setTextSize(12);rm.setTextColor(MUTED);
-                    rm.setBackground(rippleBg(0xff1E3048,10));
-                    rm.setMinHeight(dp(32));rm.setMinimumHeight(dp(32));
+                    if(idx>1){
+                        Button up=button("▲",false,()->moveDownloadUp(target));
+                        up.setContentDescription("Subir "+queued.info.title+" na fila");
+                        up.setTextSize(11);up.setTextColor(INK);
+                        up.setBackground(rippleBg(0xff1E3048,10));
+                        up.setMinHeight(dp(34));up.setMinimumHeight(dp(34));
+                        up.setPadding(dp(9),dp(2),dp(9),dp(2));
+                        LinearLayout.LayoutParams upLp=new LinearLayout.LayoutParams(-2,-2);upLp.rightMargin=dp(5);
+                        qRow.addView(up,upLp);
+                    }
+                    Button front=button("Na frente",false,()->prioritizeDownload(target));
+                    front.setContentDescription("Passar "+queued.info.title+" na frente");
+                    front.setTextSize(11);front.setTextColor(BLUE);
+                    front.setBackground(rippleBg(0xff182F4B,10));
+                    front.setMinHeight(dp(34));front.setMinimumHeight(dp(34));
+                    front.setPadding(dp(9),dp(2),dp(9),dp(2));
+                    LinearLayout.LayoutParams frLp=new LinearLayout.LayoutParams(-2,-2);frLp.rightMargin=dp(5);
+                    qRow.addView(front,frLp);
+
+                    Button rm=button("✕",false,()->cancelQueuedDownload(target));
+                    rm.setContentDescription("Cancelar "+queued.info.title+" da fila");
+                    rm.setTextSize(12);rm.setTextColor(0xffFF9A9A);
+                    rm.setBackground(rippleBg(0xff35212B,10));
+                    rm.setMinHeight(dp(34));rm.setMinimumHeight(dp(34));
                     rm.setPadding(dp(10),dp(2),dp(10),dp(2));
                     qRow.addView(rm,new LinearLayout.LayoutParams(-2,-2));
                     ytQueueBox.addView(qRow);
@@ -1078,7 +1137,10 @@ public final class MainActivity extends ComponentActivity {
             toast("Esta música já está na fila de downloads");
             return;
         }
-        ytDownloadQueue.addLast(new DownloadItem(info,option));
+        DownloadItem item=new DownloadItem(info,option);
+        long[] saved=YouTubeAudio.savedProgress(this,info,option);
+        if(saved[0]>0&&saved[1]>0){item.downloadedBytes=saved[0];item.totalBytes=saved[1];}
+        ytDownloadQueue.add(item);
         if(ytDownloading){
             ytShowProgressCard=true;
             syncDownloadProgressCard();
@@ -1088,23 +1150,78 @@ public final class MainActivity extends ComponentActivity {
         processNextDownload();
     }
 
+    private void cancelActiveDownload(){
+        if(!ytDownloading||ytActiveDownload==null)return;
+        ytActiveDownload.cancelled=true;
+        ytPreemptTarget=null;
+        ytDownloadStatus="Cancelando download…";
+        syncDownloadProgressCard();
+    }
+
+    private void cancelQueuedDownload(DownloadItem target){
+        if(target==null)return;
+        if(ytPreemptTarget==target)ytPreemptTarget=null;
+        ytDownloadQueue.remove(target);
+        io.execute(()->YouTubeAudio.discardPartial(MainActivity.this,target.info,target.option));
+        syncDownloadProgressCard();
+        toast("Download removido da fila");
+    }
+
+    private void moveDownloadUp(DownloadItem target){
+        int idx=ytDownloadQueue.indexOf(target);
+        if(idx>0){
+            Collections.swap(ytDownloadQueue,idx,idx-1);
+            syncDownloadProgressCard();
+        }else if(idx==0&&ytDownloading){
+            prioritizeDownload(target);
+        }
+    }
+
+    private void prioritizeDownload(DownloadItem target){
+        if(target==null||!ytDownloadQueue.contains(target))return;
+        ytDownloadQueue.remove(target);
+        ytDownloadQueue.add(0,target);
+        if(ytDownloading&&ytActiveDownload!=null){
+            ytPreemptTarget=target;
+            ytActiveDownload.paused=true;
+            ytDownloadStatus="Pausando e salvando progresso para priorizar…";
+            syncDownloadProgressCard();
+            toast("Passando na frente: "+target.info.title);
+        }else{
+            processNextDownload();
+        }
+    }
+
     private void processNextDownload(){
         if(ytDownloading||ytDownloadQueue.isEmpty())return;
-        DownloadItem next=ytDownloadQueue.pollFirst();
+        DownloadItem next=ytDownloadQueue.remove(0);
         if(next==null)return;
+        next.paused=false;next.cancelled=false;
         ytActiveDownload=next;
         ytDownloading=true;ytDownloadDone=false;ytDownloadFailed=false;
         ytDownloadTitle=next.info.title;ytDownloadFormat=next.option.qualityLabel;
-        ytDownloadProgress=0;ytDownloadStatus="Iniciando download…";
+        if(next.downloadedBytes>0&&next.totalBytes>0){
+            ytDownloadProgress=(int)Math.min(999L,Math.max(0L,next.downloadedBytes*1000L/next.totalBytes));
+            ytDownloadStatus=String.format(Locale.forLanguageTag("pt-BR"),"Retomando de %d%% · %s / %s",Math.round(ytDownloadProgress/10f),formatBytes(next.downloadedBytes),formatBytes(next.totalBytes));
+        }else{
+            ytDownloadProgress=0;
+            ytDownloadStatus="Iniciando download…";
+        }
         ytShowProgressCard=true;
         syncDownloadProgressCard();
 
         final long[] lastPostMs={0L};
+        YouTubeAudio.CancelCheck control=new YouTubeAudio.CancelCheck(){
+            public boolean isPaused(){return next.paused;}
+            public boolean isCancelled(){return next.cancelled;}
+        };
         downloadExecutor.execute(()->{
             try{
                 Track downloaded=YouTubeAudio.download(MainActivity.this,next.info,next.option,(bytes,totalBytes)->{
+                    next.downloadedBytes=bytes;
+                    if(totalBytes>0)next.totalBytes=totalBytes;
                     long now=SystemClock.uptimeMillis();
-                    if(now-lastPostMs[0]<120&&(totalBytes<=0||bytes<totalBytes))return;
+                    if(now-lastPostMs[0]<100&&(totalBytes<=0||bytes<totalBytes))return;
                     lastPostMs[0]=now;
                     int pct=totalBytes>0?(int)Math.min(1000L,Math.max(0L,bytes*1000L/totalBytes)):0;
                     String detail=totalBytes>0
@@ -1116,7 +1233,7 @@ public final class MainActivity extends ComponentActivity {
                         ytDownloadStatus=detail;
                         syncDownloadProgressCard();
                     });
-                });
+                },control);
                 runOnUiThread(()->{
                     if(isDestroyed())return;
                     ytDownloading=false;ytActiveDownload=null;
@@ -1134,6 +1251,35 @@ public final class MainActivity extends ComponentActivity {
                         ytDownloadStatus="Concluído · Salvo em Music/Freesic";
                         syncDownloadProgressCard();
                         toast("Download concluído: "+downloaded.title);
+                    }
+                });
+            }catch(YouTubeAudio.DownloadPausedException paused){
+                runOnUiThread(()->{
+                    if(isDestroyed())return;
+                    ytDownloading=false;ytActiveDownload=null;
+                    next.paused=false;
+                    DownloadItem priority=ytPreemptTarget;
+                    ytPreemptTarget=null;
+                    ytDownloadQueue.add(0,next);
+                    if(priority!=null&&ytDownloadQueue.contains(priority)){
+                        ytDownloadQueue.remove(priority);
+                        ytDownloadQueue.add(0,priority);
+                    }
+                    processNextDownload();
+                });
+            }catch(YouTubeAudio.DownloadCancelledException cancelled){
+                runOnUiThread(()->{
+                    if(isDestroyed())return;
+                    ytDownloading=false;ytActiveDownload=null;
+                    ytPreemptTarget=null;
+                    if(!ytDownloadQueue.isEmpty()){
+                        toast("Download cancelado · Avançando fila");
+                        processNextDownload();
+                    }else{
+                        ytDownloadDone=false;ytDownloadFailed=false;ytDownloadProgress=0;
+                        ytDownloadStatus="Download cancelado";
+                        syncDownloadProgressCard();
+                        toast("Download cancelado");
                     }
                 });
             }catch(Exception e){

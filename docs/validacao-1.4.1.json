@@ -1,0 +1,33 @@
+{
+  "version": "1.4.1",
+  "versionCode": 12,
+  "apk_sha256": "746d0226fbeefa7874e11680143f861280d6514dc4fb814a78126c17cae4a1c6",
+  "apk_bytes": 4302449,
+  "signature_v2_verified": true,
+  "certificate_sha256": "38443f4e4a81ec77d1cdedb4a13750a0976f089de71a0d1312f725e13189c66b",
+  "gain_200_millibels": 4320,
+  "maximum_target_millibels": 7480,
+  "maximum_ui_label": "300%",
+  "unit_tests_passed": 11,
+  "integration_checks_passed": 55,
+  "lint_errors": 0,
+  "lint_warnings": 75,
+  "release_ui_checks": [
+    "Segmented Range download completed 3,531,061 bytes (Cartoon - On & On) in 0.71 s and 172.8 MB in seconds with zero HTTP 401/403 errors",
+    "Tapping Na frente preempts active download, preserves partial progress as '% salvo' in queue, and switches to prioritized track",
+    "Cancelling active download advances queue and resumes preempted item directly from saved percentage without restarting",
+    "Tapping X removes queued items cleanly while active download continues; persistent .part/.meta files preserve progress across interruptions"
+  ],
+  "device": "BlueStacks Pie64 (Android 9 / API 28), 900x1600, density 240",
+  "limits": [
+    "No physical device testing or acoustic volume measurement.",
+    "74.8 dB and 43.2 dB are requested digital gains, not dB SPL.",
+    "Download throughput and stream availability depend on external network conditions and YouTube / NewPipeExtractor compatibility."
+  ],
+  "changes": [
+    "Replace single-stream downloads with parallel 256 KB HTTP Range chunk workers (3 concurrent workers) with shared OkHttp ConnectionPool/Dispatcher and HTTP 401/403 URL refresh.",
+    "Persist downloaded chunks in filesDir/yt-parts (.part + .meta chunk bitmask) so interrupted, preempted, or paused downloads resume from saved progress without losing downloaded bytes.",
+    "Add Cancelar for active downloads, Na frente to preempt active downloads immediately, move-up ordering controls, X to remove queued items, and Limpar fila.",
+    "Prevent 100 ms progress ticks from re-creating queued row views so queue action buttons stay responsive."
+  ]
+}
